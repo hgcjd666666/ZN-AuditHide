@@ -3,5 +3,5 @@ name=${moduleName}
 version=${versionName}
 versionCode=${versionCode}
 author=aviraxp
-description=Replace sensitive context in audit log.
+description=Hide procfs related audit messages from logcat.
 #updateJson=

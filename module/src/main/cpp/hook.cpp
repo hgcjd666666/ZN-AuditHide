@@ -1,93 +1,145 @@
-#include <android/log.h>
-#include <cstring>
-#include <cstdlib>
-#include <cstdarg>
-#include <vector>
+/*
+ * ZN - Audit Patch
+ *
+ * Mirrors the AOSP change (platform/system/logging 3725346) that keeps
+ * application-triggered procfs AVC records out of the log buffers:
+ *
+ *     if (uid >= AID_APP_START && strstr(str, "dev=\"proc\"")) {
+ *         free(str);
+ *         return 0;
+ *     }
+ *
+ * logd formats every audit record with vasprintf() in LogAudit::logPrint(),
+ * and logPrint() gives up as soon as that call fails, so returning -1 from the
+ * hook drops the record before it reaches any buffer.  The uid AOSP reads from
+ * pidToUid() is recovered here from the " pid=" field of the record itself.
+ */
+
+#include <dlfcn.h>
 #include <link.h>
-#include <sys/auxv.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
 #include "zygisk_next_api.h"
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "zn-auditpatch", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "zn-auditpatch", __VA_ARGS__)
+namespace {
 
-static ZygiskNextAPI api_table;
+using Vasprintf = int (*)(char**, const char*, va_list);
 
-static int (*old_vasprintf)(char **strp, const char *fmt, va_list ap) = nullptr;
+constexpr char kAvcMarker[] = "avc:";
+constexpr char kProcDev[] = "dev=\"proc\"";
+constexpr int kAidAppStart = 10000;
 
-static bool has_quote_after(const char *pos, size_t match_len) {
-    const char *end = pos + match_len;
-    while (*end != '\0') {
-        if (*end == '"') {
-            return true;
-        }
-        end++;
+Vasprintf g_vasprintf = nullptr;
+
+// "` pid=`" is the field logd itself parses in LogAudit::log().
+int audit_pid(const char* record) {
+    const char* field = strstr(record, " pid=");
+    if (field == nullptr) {
+        return -1;
     }
-    return false;
+    field += sizeof(" pid=") - 1;
+    if (*field < '0' || *field > '9') {
+        return -1;
+    }
+    const long pid = strtol(field, nullptr, 10);
+    return pid > 0 ? static_cast<int>(pid) : -1;
 }
 
-static int my_vasprintf(char **strp, const char *fmt, va_list ap) {
-    // https://cs.android.com/android/platform/superproject/main/+/main:system/logging/logd/LogAudit.cpp;l=210
-    auto result = old_vasprintf(strp, fmt, ap);
-
-    if (result > 0 && *strp) {
-        // https://cs.android.com/android/platform/superproject/main/+/main:external/selinux/libselinux/src/android/android_seapp.c;l=694
-        constexpr std::string_view target_context = "tcontext=u:r:priv_app:s0:c512,c768";
-        constexpr std::string_view source_contexts[] = {
-                "tcontext=u:r:su:s0",
-                "tcontext=u:r:magisk:s0"
-        };
-
-        for (const auto &source: source_contexts) {
-            char *pos = strstr(*strp, source.data());
-
-            if (pos && !has_quote_after(pos, source.size())) {
-                size_t extra_space = (target_context.size() > source.size()) ?
-                                     (target_context.size() - source.size()) : 0;
-
-                // Reverse double space in case
-                char *new_str = static_cast<char *>(malloc(result + 2 * extra_space + 1));
-
-                strcpy(new_str, *strp);
-                pos = new_str + (pos - *strp);
-
-                if (source.size() != target_context.size()) {
-                    memmove(pos + target_context.size(), pos + source.size(),
-                            strlen(pos + source.size()) + 1);
-                }
-                memcpy(pos, target_context.data(), target_context.size());
-
-                free(*strp);
-                *strp = new_str;
-                return static_cast<int>(strlen(new_str));
-            }
-        }
+// Owner of /proc/<pid> is the effective uid of the process that raised the
+// record, which is what pidToUid() resolves to on the logd side.
+int process_uid(int pid) {
+    char path[32];
+    const int length = snprintf(path, sizeof(path), "/proc/%d", pid);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) {
+        return -1;
     }
-
-    return result;
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        return -1;
+    }
+    return static_cast<int>(info.st_uid);
 }
 
-void onModuleLoaded(void *self_handle, const struct ZygiskNextAPI *api) {
-    memcpy(&api_table, api, sizeof(ZygiskNextAPI));
+int hooked_vasprintf(char** out, const char* format, va_list args) {
+    const int size = g_vasprintf(out, format, args);
+    if (size < 0 || *out == nullptr) {
+        return size;
+    }
 
+    if (strstr(*out, kAvcMarker) == nullptr || strstr(*out, kProcDev) == nullptr) {
+        return size;
+    }
+
+    const int pid = audit_pid(*out);
+    if (pid <= 0) {
+        return size;
+    }
+
+    const int uid = process_uid(pid);
+    if (uid < kAidAppStart) {
+        return size;
+    }
+
+    free(*out);
+    *out = nullptr;
+    return -1;
+}
+
+// The main executable is the only image dl_iterate_phdr() reports without a
+// path; filtering the linker out through AT_BASE depends on linker internals.
+void* main_executable_base() {
     void* base = nullptr;
-    dl_iterate_phdr([](struct dl_phdr_info* info, size_t sz, void* data) -> int {
-        auto linker_base = (uintptr_t) getauxval(AT_BASE);
-        if (linker_base == info->dlpi_addr)
-            return 0;
-        *reinterpret_cast<void**>(data) = (void*) info->dlpi_addr;
-        return 1;
-    }, &base);
-
-    auto ret = api_table.pltHook(base, "vasprintf", (void *) my_vasprintf, (void **) &old_vasprintf);
-    if (ret == ZN_SUCCESS) {
-        LOGI("logd PLT hook success");
-    } else {
-        LOGE("logd PLT hook failure, code: %d", ret);
-    }
+    dl_iterate_phdr(
+            [](dl_phdr_info* info, size_t, void* data) -> int {
+                if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
+                    *static_cast<void**>(data) = reinterpret_cast<void*>(info->dlpi_addr);
+                    return 1;
+                }
+                return 0;
+            },
+            &base);
+    return base;
 }
+
+void on_module_loaded(void* /*self_handle*/, const ZygiskNextAPI* api) {
+    if (api == nullptr) {
+        return;
+    }
+
+    // logd reaches vasprintf() through libc, so hooking the symbol covers every
+    // call site; the PLT of the executable stays as a fallback.
+    int result = ZN_FAILED;
+    void* target = dlsym(RTLD_DEFAULT, "vasprintf");
+    if (target != nullptr && api->inlineHook != nullptr) {
+        result = api->inlineHook(target, reinterpret_cast<void*>(&hooked_vasprintf),
+                                 reinterpret_cast<void**>(&g_vasprintf));
+        if (result != ZN_SUCCESS) {
+            g_vasprintf = nullptr;
+        }
+    }
+
+    if (result == ZN_SUCCESS && g_vasprintf != nullptr) {
+        return;
+    }
+
+    void* base = main_executable_base();
+    if (base == nullptr || api->pltHook == nullptr) {
+        return;
+    }
+    (void)api->pltHook(base, "vasprintf", reinterpret_cast<void*>(&hooked_vasprintf),
+                       reinterpret_cast<void**>(&g_vasprintf));
+}
+
+}  // namespace
 
 __attribute__((visibility("default"), unused))
 struct ZygiskNextModule zn_module = {
         .target_api_version = ZYGISK_NEXT_API_VERSION_1,
-        .onModuleLoaded = onModuleLoaded,
+        .onModuleLoaded = on_module_loaded,
 };
